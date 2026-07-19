@@ -1,0 +1,24 @@
+[project]
+name = "rmf-captcha-local"
+version = "0.1.0"
+description = "Local Turnstile solver launcher (wraps vendored turnstile-solver)"
+requires-python = ">=3.12"
+dependencies = [
+  "quart>=0.19",
+  "camoufox>=0.4",
+  "patchright>=1.50",
+  "rich>=13",
+  "requests>=2.31",
+  "python-dotenv>=1.0",
+]
+
+[project.scripts]
+rmf-captcha = "rmf_captcha_local.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["rmf_captcha_local*"]
