@@ -1,0 +1,114 @@
+# RMF Captcha 镜像：每次构建拉取「当前最新」Camoufox + UBO
+# 构建上下文：register-machine 目录
+#
+#   docker build -f deploy/Dockerfile.captcha -t rmf-captcha:local \
+#     --build-arg CACHEBUST=$(date +%s) \
+#     --build-arg HTTP_PROXY=http://127.0.0.1:10808 \
+#     --build-arg HTTPS_PROXY=http://127.0.0.1:10808 \
+#     .
+#
+# 说明：
+# - 不 pin Camoufox / UBO 版本；`camoufox fetch` 取库当前 active 渠道最新
+# - UBO 使用 AMO latest.xpi
+# - CACHEBUST 变化会使 bake 层 cache 失效，保证每次 CI 真正重新下载
+
+FROM python:3.12-slim-bookworm
+
+ARG HTTP_PROXY
+ARG HTTPS_PROXY
+ARG TARGETARCH
+# 传入时间戳或 git sha 以强制刷新浏览器层
+ARG CACHEBUST=1
+
+ENV HTTP_PROXY=${HTTP_PROXY} \
+    HTTPS_PROXY=${HTTPS_PROXY} \
+    http_proxy=${HTTP_PROXY} \
+    https_proxy=${HTTPS_PROXY} \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    TURNSTILE_LAZY=1 \
+    TURNSTILE_IDLE_SEC=180 \
+    XDG_CACHE_HOME=/opt/browser-cache \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/browser-cache/ms-playwright \
+    PYTHONUTF8=1
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl \
+      libgtk-3-0 libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 \
+      libxfixes3 libxrandr2 libxrender1 libasound2 libdbus-1-3 libdrm2 \
+      libgbm1 libnspr4 libnss3 libpango-1.0-0 libatk1.0-0 libatk-bridge2.0-0 \
+      fonts-liberation \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY vendor/turnstile-solver /app/turnstile-solver
+COPY packages/rmf_captcha_local /app/packages/rmf_captcha_local
+
+WORKDIR /app/turnstile-solver
+
+# Python 依赖：camoufox 包本身也不 pin，跟随 PyPI 最新兼容版
+RUN python -m pip install --no-cache-dir -U pip setuptools wheel \
+ && if [ -f requirements.txt ]; then pip install --no-cache-dir -r requirements.txt; \
+    else pip install --no-cache-dir \
+      "quart>=0.19" "camoufox>=0.4" "patchright>=1.50" "playwright>=1.40" \
+      "rich>=13" "requests>=2.31" "python-dotenv>=1.0"; fi \
+ && pip install --no-cache-dir -e /app/packages/rmf_captcha_local
+
+# ---- 每次 CACHEBUST 变化都会重跑：拉最新 Camoufox + 最新 UBO ----
+RUN --mount=type=cache,target=/root/.cache/pip \
+    echo "CACHEBUST=${CACHEBUST}" \
+ && mkdir -p /opt/browser-cache \
+ && python -m camoufox sync \
+ && python -m camoufox fetch \
+ && python - <<'PY'
+import io
+import zipfile
+import shutil
+from pathlib import Path
+
+import requests
+from camoufox.addons import ADDONS_DIR
+from camoufox.pkgman import camoufox_path
+
+p = camoufox_path(download_if_missing=False)
+print("camoufox_path", p)
+assert p and Path(p).exists(), "camoufox not installed after fetch"
+
+# 打印版本信息便于构建日志追溯
+try:
+    from camoufox.pkgman import installed_verstr
+    print("camoufox_version", installed_verstr())
+except Exception as e:
+    print("camoufox_version_unknown", e)
+
+ADDONS_DIR.mkdir(parents=True, exist_ok=True)
+dest = ADDONS_DIR / "UBO"
+if dest.exists():
+    shutil.rmtree(dest)
+dest.mkdir(parents=True)
+# 始终 latest
+url = "https://addons.mozilla.org/firefox/downloads/latest/ublock-origin/latest.xpi"
+r = requests.get(url, timeout=180)
+r.raise_for_status()
+with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+    zf.extractall(dest)
+assert (dest / "manifest.json").exists(), "UBO manifest missing"
+print("UBO ok", dest)
+PY
+
+# 不把构建代理带进运行时
+ENV HTTP_PROXY= \
+    HTTPS_PROXY= \
+    http_proxy= \
+    https_proxy=
+
+WORKDIR /app/turnstile-solver
+EXPOSE 5072
+CMD ["python", "-X", "utf8", "api_solver.py", \
+     "--browser_type", "camoufox", \
+     "--thread", "1", \
+     "--host", "0.0.0.0", \
+     "--port", "5072", \
+     "--debug"]

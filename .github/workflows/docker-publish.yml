@@ -1,0 +1,254 @@
+# 自动构建并推送 Docker 镜像（API + Captcha）
+#
+# 触发：
+#   - push 到 main/master
+#   - 打 tag：v*（如 v1.0.0）
+#   - 手动 workflow_dispatch（可勾选是否构建 captcha / 架构）
+#
+# 默认推送到 GHCR：
+#   ghcr.io/<owner>/<repo>/rmf-api
+#   ghcr.io/<owner>/<repo>/rmf-captcha
+#
+# 可选 Docker Hub（设置 secrets）：
+#   DOCKERHUB_USERNAME / DOCKERHUB_TOKEN
+#   并在 variables 中设置 DOCKERHUB_REPO_PREFIX（如 myuser 或 myorg/rmf）
+#
+# Captcha 镜像很大（含 Camoufox）；arm64 仅在 Camoufox 提供对应包时启用。
+
+name: docker-publish
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      build_captcha:
+        description: "构建并推送 captcha 镜像（体积大、耗时长）"
+        type: boolean
+        default: true
+      captcha_platforms:
+        description: "captcha 目标架构（Camoufox 无 arm 包时只用 linux/amd64）"
+        type: string
+        default: "linux/amd64"
+      api_platforms:
+        description: "api 目标架构"
+        type: string
+        default: "linux/amd64,linux/arm64"
+      push:
+        description: "是否推送到仓库（false 则仅本地 load 验证，仅限单架构）"
+        type: boolean
+        default: true
+
+env:
+  # 构建 captcha 时拉取 GitHub/AMO 可选代理（仓库 Variables 或 Secrets）
+  BUILD_HTTP_PROXY: ${{ vars.BUILD_HTTP_PROXY || secrets.BUILD_HTTP_PROXY || '' }}
+  BUILD_HTTPS_PROXY: ${{ vars.BUILD_HTTPS_PROXY || secrets.BUILD_HTTPS_PROXY || '' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install & test
+        run: |
+          python -m pip install -U pip
+          pip install -e packages/rmf_core -e packages/rmf_store -e packages/rmf_captcha \
+            -e packages/rmf_mail -e packages/rmf_proxy -e packages/rmf_remote \
+            -e packages/rmf_captcha_local \
+            -e providers/demo -e providers/xai -e packages/rmf_api \
+            "pytest>=8" pytest-asyncio httpx asgi-lifespan cryptography
+          pytest -q
+
+  meta:
+    runs-on: ubuntu-latest
+    needs: test
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      api_tags_ghcr: ${{ steps.meta.outputs.api_tags_ghcr }}
+      captcha_tags_ghcr: ${{ steps.meta.outputs.captcha_tags_ghcr }}
+      api_tags_dh: ${{ steps.meta.outputs.api_tags_dh }}
+      captcha_tags_dh: ${{ steps.meta.outputs.captcha_tags_dh }}
+      push_dockerhub: ${{ steps.meta.outputs.push_dockerhub }}
+      build_captcha: ${{ steps.meta.outputs.build_captcha }}
+      api_platforms: ${{ steps.meta.outputs.api_platforms }}
+      captcha_platforms: ${{ steps.meta.outputs.captcha_platforms }}
+      do_push: ${{ steps.meta.outputs.do_push }}
+    steps:
+      - id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_LC="${GITHUB_REPOSITORY,,}"
+          GHCR="ghcr.io/${REPO_LC}"
+
+          # 版本号：tag 用 tag 名；branch 用 sha 短号 + latest
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="sha-${GITHUB_SHA::7}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          # 是否推送 Docker Hub
+          if [[ -n "${{ secrets.DOCKERHUB_USERNAME }}" && -n "${{ secrets.DOCKERHUB_TOKEN }}" ]]; then
+            echo "push_dockerhub=true" >> "$GITHUB_OUTPUT"
+            PREFIX="${{ vars.DOCKERHUB_REPO_PREFIX }}"
+            if [[ -z "${PREFIX}" ]]; then
+              PREFIX="${{ secrets.DOCKERHUB_USERNAME }}"
+            fi
+            DH_API="${PREFIX}/rmf-api"
+            DH_CAP="${PREFIX}/rmf-captcha"
+          else
+            echo "push_dockerhub=false" >> "$GITHUB_OUTPUT"
+            DH_API=""
+            DH_CAP=""
+          fi
+
+          # 平台
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            API_PLAT="${{ inputs.api_platforms }}"
+            CAP_PLAT="${{ inputs.captcha_platforms }}"
+            BUILD_CAP="${{ inputs.build_captcha }}"
+            DO_PUSH="${{ inputs.push }}"
+          else
+            API_PLAT="linux/amd64,linux/arm64"
+            # 默认 captcha 只打 amd64（更稳）；需要 arm 时在 Variables 设 CAPTCHA_PLATFORMS
+            CAP_PLAT="${{ vars.CAPTCHA_PLATFORMS || 'linux/amd64' }}"
+            BUILD_CAP="true"
+            DO_PUSH="true"
+          fi
+          echo "api_platforms=${API_PLAT}" >> "$GITHUB_OUTPUT"
+          echo "captcha_platforms=${CAP_PLAT}" >> "$GITHUB_OUTPUT"
+          echo "build_captcha=${BUILD_CAP}" >> "$GITHUB_OUTPUT"
+          echo "do_push=${DO_PUSH}" >> "$GITHUB_OUTPUT"
+
+          # GHCR tags
+          API_GHCR="${GHCR}/rmf-api:${VERSION}"
+          CAP_GHCR="${GHCR}/rmf-captcha:${VERSION}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            API_GHCR="${API_GHCR},${GHCR}/rmf-api:latest"
+            CAP_GHCR="${CAP_GHCR},${GHCR}/rmf-captcha:latest"
+          elif [[ "${GITHUB_REF_NAME}" == "main" || "${GITHUB_REF_NAME}" == "master" ]]; then
+            API_GHCR="${API_GHCR},${GHCR}/rmf-api:latest"
+            CAP_GHCR="${CAP_GHCR},${GHCR}/rmf-captcha:latest"
+          fi
+          echo "api_tags_ghcr=${API_GHCR}" >> "$GITHUB_OUTPUT"
+          echo "captcha_tags_ghcr=${CAP_GHCR}" >> "$GITHUB_OUTPUT"
+
+          if [[ -n "${DH_API}" ]]; then
+            API_DH="${DH_API}:${VERSION}"
+            CAP_DH="${DH_CAP}:${VERSION}"
+            if [[ "${GITHUB_REF}" == refs/tags/* || "${GITHUB_REF_NAME}" == "main" || "${GITHUB_REF_NAME}" == "master" ]]; then
+              API_DH="${API_DH},${DH_API}:latest"
+              CAP_DH="${CAP_DH},${DH_CAP}:latest"
+            fi
+            echo "api_tags_dh=${API_DH}" >> "$GITHUB_OUTPUT"
+            echo "captcha_tags_dh=${CAP_DH}" >> "$GITHUB_OUTPUT"
+          else
+            echo "api_tags_dh=" >> "$GITHUB_OUTPUT"
+            echo "captcha_tags_dh=" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-api:
+    runs-on: ubuntu-latest
+    needs: meta
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login GHCR
+        if: needs.meta.outputs.do_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login Docker Hub
+        if: needs.meta.outputs.do_push == 'true' && needs.meta.outputs.push_dockerhub == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build & push rmf-api
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.api
+          platforms: ${{ needs.meta.outputs.api_platforms }}
+          push: ${{ needs.meta.outputs.do_push == 'true' }}
+          # 多架构必须 push 或 oci-mediatypes；仅验证时建议单架构 + load
+          load: ${{ needs.meta.outputs.do_push != 'true' && !contains(needs.meta.outputs.api_platforms, ',') }}
+          tags: |
+            ${{ needs.meta.outputs.api_tags_ghcr }}
+            ${{ needs.meta.outputs.api_tags_dh }}
+          cache-from: type=gha,scope=rmf-api
+          cache-to: type=gha,mode=max,scope=rmf-api
+          provenance: false
+
+  build-captcha:
+    if: needs.meta.outputs.build_captcha == 'true'
+    runs-on: ubuntu-latest
+    needs: meta
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login GHCR
+        if: needs.meta.outputs.do_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Login Docker Hub
+        if: needs.meta.outputs.do_push == 'true' && needs.meta.outputs.push_dockerhub == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build & push rmf-captcha
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Dockerfile.captcha
+          platforms: ${{ needs.meta.outputs.captcha_platforms }}
+          push: ${{ needs.meta.outputs.do_push == 'true' }}
+          load: ${{ needs.meta.outputs.do_push != 'true' && !contains(needs.meta.outputs.captcha_platforms, ',') }}
+          # 不固定 Camoufox：CACHEBUST 每次构建变化，强制 re-run fetch（拉当时最新）
+          # 基础依赖层仍可走 GHA cache；仅 bake 浏览器那一层因 ARG 变化而失效
+          build-args: |
+            HTTP_PROXY=${{ env.BUILD_HTTP_PROXY }}
+            HTTPS_PROXY=${{ env.BUILD_HTTPS_PROXY }}
+            CACHEBUST=${{ github.sha }}-${{ github.run_id }}
+          tags: |
+            ${{ needs.meta.outputs.captcha_tags_ghcr }}
+            ${{ needs.meta.outputs.captcha_tags_dh }}
+          cache-from: type=gha,scope=rmf-captcha
+          cache-to: type=gha,mode=max,scope=rmf-captcha
+          provenance: false
+
+    timeout-minutes: 180

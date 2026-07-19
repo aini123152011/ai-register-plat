@@ -1,0 +1,57 @@
+name: rmf
+
+services:
+  captcha:
+    image: ${RMF_CAPTCHA_IMAGE:-rmf-captcha:local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.captcha
+      args:
+        HTTP_PROXY: ${BUILD_HTTP_PROXY:-}
+        HTTPS_PROXY: ${BUILD_HTTPS_PROXY:-}
+    container_name: rmf-captcha
+    restart: unless-stopped
+    expose:
+      - "5072"
+    shm_size: "1gb"
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      TURNSTILE_LAZY: ${TURNSTILE_LAZY:-1}
+      TURNSTILE_IDLE_SEC: ${TURNSTILE_IDLE_SEC:-180}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5072/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+  api:
+    image: ${RMF_API_IMAGE:-rmf-api:local}
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.api
+    container_name: rmf-api
+    restart: unless-stopped
+    depends_on:
+      captcha:
+        condition: service_healthy
+    ports:
+      - "${RMF_PORT:-8788}:8788"
+    env_file:
+      - ../.env
+    environment:
+      RMF_HOST: "0.0.0.0"
+      RMF_PORT: "8788"
+      RMF_DATA_DIR: "/data"
+      RMF_CAPTCHA_MODE: "inline"
+      RMF_CAPTCHA_URL: "http://captcha:5072"
+      PYTHONPATH: "/app/vendor/grok-build-auth:/app/vendor"
+    volumes:
+      - ../data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8788/api/v1/system/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s

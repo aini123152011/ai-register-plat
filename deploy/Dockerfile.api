@@ -1,0 +1,42 @@
+# 构建上下文：register-machine 目录
+#   docker build -f deploy/Dockerfile.api -t rmf-api:local .
+
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    RMF_HOST=0.0.0.0 \
+    RMF_PORT=8788 \
+    RMF_DATA_DIR=/data \
+    PYTHONPATH=/app/vendor/grok-build-auth:/app/vendor
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY packages /app/packages
+COPY providers /app/providers
+COPY web /app/web
+COPY vendor /app/vendor
+COPY pyproject.toml /app/pyproject.toml
+
+RUN python -m pip install --no-cache-dir -U pip setuptools wheel \
+ && python -m pip install --no-cache-dir \
+      -e /app/packages/rmf_core \
+      -e /app/packages/rmf_store \
+      -e /app/packages/rmf_captcha \
+      -e /app/packages/rmf_mail \
+      -e /app/packages/rmf_proxy \
+      -e /app/packages/rmf_remote \
+      -e /app/packages/rmf_captcha_local \
+      -e /app/providers/demo \
+      -e /app/providers/xai \
+      -e /app/packages/rmf_api \
+      curl_cffi httpx cryptography
+
+EXPOSE 8788
+VOLUME ["/data"]
+CMD ["python", "-m", "rmf_api"]
