@@ -1,0 +1,29 @@
+[project]
+name = "rmf-api"
+version = "0.1.0"
+description = "RMF FastAPI service"
+requires-python = ">=3.12"
+dependencies = [
+  "rmf-core",
+  "rmf-store",
+  "rmf-captcha",
+  "rmf-mail",
+  "rmf-proxy",
+  "rmf-remote",
+  "rmf-provider-demo",
+  "rmf-provider-xai",
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "pydantic-settings>=2.0",
+]
+
+[project.scripts]
+rmf-api = "rmf_api.main:run"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["rmf_api*"]

@@ -1,0 +1,17 @@
+[project]
+name = "rmf-core"
+version = "0.1.0"
+description = "RMF core"
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.0",
+  "cryptography>=42.0",
+]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["rmf_core*"]
